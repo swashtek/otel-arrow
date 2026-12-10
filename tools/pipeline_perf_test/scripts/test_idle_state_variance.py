@@ -323,6 +323,80 @@ class VarianceAnalysisTests(unittest.TestCase):
         self.assertEqual(entries["idle_test_duration_mean"]["value"], 60.0)
         self.assertIn("Observation window: 60.0 s mean (55.2 - 64.8 s)", out.getvalue())
 
+    # Scenario: five runs report idle memory (one of them an outlier), idle CPU,
+    # and a jittered window, and the trend series are written with a prefix
+    # and a runner description.
+    # Guarantees: exactly the prefixed memory median and CPU mean are written,
+    # so the outlier run cannot move the memory point; each range is the
+    # run-to-run stddev, and each tooltip gives the run count, min/max, CV,
+    # window range, and runner description.
+    def test_trend_output_publishes_memory_median_and_cpu_mean(self):
+        memory = [100.0, 101.0, 99.0, 100.0, 130.0]
+        cpu = [0.2, 0.4, 0.0, 0.2, 0.2]
+        windows = [55.0, 65.0, 60.0, 58.0, 62.0]
+        for i, (mib, pct, window) in enumerate(zip(memory, cpu, windows), start=1):
+            write_sample(self.tmp, i, mib, cpu=pct, window=window)
+        result = variance.analyze(self.tmp, expected_sample_count=5)
+        output_json = self.tmp / "out" / "trend.json"
+
+        variance.write_trend_output(
+            result, output_json, "windows", ["Runner: win25, Test CPU, 4 logical cores"]
+        )
+
+        entries = {e["name"]: e for e in json.loads(output_json.read_text(encoding="utf-8"))}
+        self.assertEqual(
+            sorted(entries), ["windows_idle_cpu_percentage_mean", "windows_idle_ram_mib_median"]
+        )
+        ram = entries["windows_idle_ram_mib_median"]
+        self.assertEqual((ram["value"], ram["unit"], ram["range"]), (100.0, "MiB", "+/- 13.44"))
+        self.assertEqual(
+            ram["extra"].splitlines(),
+            [
+                "Median of 5 runs (min 99.00, max 130.00 MiB, CV 12.67%)",
+                "Observation window: 55.0-65.0 s per run",
+                "Runner: win25, Test CPU, 4 logical cores",
+            ],
+        )
+        cpu_entry = entries["windows_idle_cpu_percentage_mean"]
+        self.assertEqual(
+            (cpu_entry["value"], cpu_entry["unit"], cpu_entry["range"]), (0.2, "%", "+/- 0.141")
+        )
+        self.assertEqual(
+            cpu_entry["extra"].splitlines()[0], "Mean of 5 runs (min 0.000, max 0.400%, CV 70.71%)"
+        )
+
+    # Scenario: every run reports exactly 0% idle CPU, and trend series are
+    # written.
+    # Guarantees: a 0% CPU point is still published, with its CV shown as
+    # undefined instead of failing the run after all measurements succeeded.
+    def test_trend_output_publishes_zero_cpu_with_undefined_cv(self):
+        for i, value in enumerate([100.0, 101.0, 99.0], start=1):
+            write_sample(self.tmp, i, value, cpu=0.0)
+        result = variance.analyze(self.tmp)
+        output_json = self.tmp / "out" / "trend.json"
+
+        variance.write_trend_output(result, output_json, "windows")
+
+        entries = {e["name"]: e for e in json.loads(output_json.read_text(encoding="utf-8"))}
+        cpu_entry = entries["windows_idle_cpu_percentage_mean"]
+        self.assertEqual(cpu_entry["value"], 0.0)
+        self.assertIn("CV n/a (mean is 0)", cpu_entry["extra"])
+
+    # Scenario: every run reports idle memory, but only one run reports idle
+    # CPU, so no CPU variance is available.
+    # Guarantees: only the memory series is written, so a CPU point is never
+    # published from a single run.
+    def test_trend_output_omits_cpu_without_cpu_variance(self):
+        write_sample(self.tmp, 1, 100.0, cpu=0.2)
+        write_sample(self.tmp, 2, 101.0)
+        result = variance.analyze(self.tmp)
+        output_json = self.tmp / "out" / "trend.json"
+
+        variance.write_trend_output(result, output_json, "windows")
+
+        entries = json.loads(output_json.read_text(encoding="utf-8"))
+        self.assertEqual([e["name"] for e in entries], ["windows_idle_ram_mib_median"])
+
 
 class RunIterationsTests(unittest.TestCase):
     def setUp(self):
@@ -467,8 +541,8 @@ class RunnerMainTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_main(self, orchestrator, output_dir: str = "results/variance"):
-        args = list(self.args)
+    def run_main(self, orchestrator, output_dir: str = "results/variance", extra_args=()):
+        args = list(self.args) + list(extra_args)
         args[args.index("--output-dir") + 1] = output_dir
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return runner.main(args, self.env, orchestrator, self.tmp)
@@ -476,8 +550,9 @@ class RunnerMainTests(unittest.TestCase):
     # Scenario: a full run with iteration settings passed as flags succeeds.
     # Guarantees: relative paths resolve against the perf test directory, the
     # flag values are recorded in the metadata, the output directory holds
-    # metadata, samples, and the variance summary, and the job summary gets
-    # both the metadata table and the variance report.
+    # metadata, samples, and the variance summary but no trend series (none
+    # was requested), and the job summary gets both the metadata table and
+    # the variance report.
     def test_successful_run_writes_metadata_variance_and_summary(self):
         orchestrator = FakeOrchestrator(self.results_dir, [999.0, 100.0, 101.0, 99.0])
 
@@ -492,6 +567,7 @@ class RunnerMainTests(unittest.TestCase):
         self.assertEqual(metadata["measured_iterations"], 3)
         self.assertEqual(metadata["max_cv_percent"], 10.0)
         self.assertTrue((self.output_dir / runner.VARIANCE_FILE).is_file())
+        self.assertFalse((self.output_dir / runner.TREND_FILE).exists())
         self.assertEqual(len(orchestrator.calls), 4)
         summary = self.summary.read_text(encoding="utf-8")
         self.assertIn("### Runner metadata", summary)
@@ -499,16 +575,39 @@ class RunnerMainTests(unittest.TestCase):
         self.assertIn("### Windows idle state variance (1 core) (N=3)", summary)
         self.assertIn("[MEMORY STABLE]", summary)
 
-    # Scenario: a measured run fails after metadata has been recorded.
-    # Guarantees: main exits non-zero and writes no variance summary, while the
-    # runner metadata remains available for diagnosing the failure.
+    # Scenario: a full run passes --series-prefix.
+    # Guarantees: trend.json is written beside variance.json with the
+    # prefixed memory median, and its tooltip names the runner image and CPU,
+    # so a hosted-runner hardware change is visible on the dashboard.
+    def test_series_prefix_writes_trend_series_with_runner_context(self):
+        self.env.update({"ImageOS": "win25", "ImageVersion": "20261201.1"})
+        orchestrator = FakeOrchestrator(self.results_dir, [999.0, 100.0, 101.0, 99.0])
+
+        with patch.object(runner, "_cpu_model", return_value="Test CPU"):
+            exit_code = self.run_main(orchestrator, extra_args=["--series-prefix", "windows"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertTrue((self.output_dir / runner.VARIANCE_FILE).is_file())
+        entries = json.loads((self.output_dir / runner.TREND_FILE).read_text(encoding="utf-8"))
+        self.assertEqual([e["name"] for e in entries], ["windows_idle_ram_mib_median"])
+        self.assertEqual(entries[0]["value"], 100.0)
+        self.assertIn("Runner: win25 20261201.1, Test CPU, ", entries[0]["extra"])
+
+    # Scenario: a measured run fails after metadata has been recorded, with
+    # trend series requested.
+    # Guarantees: main exits non-zero and writes neither the variance summary
+    # nor trend series, so a partial run is never published, while the runner
+    # metadata remains available for diagnosing the failure.
     def test_failed_run_exits_non_zero_without_variance(self):
         orchestrator = FakeOrchestrator(self.results_dir, [100.0, 100.0], exit_codes=[0, 3])
 
-        self.assertEqual(self.run_main(orchestrator), 1)
+        self.assertEqual(
+            self.run_main(orchestrator, extra_args=["--series-prefix", "windows"]), 1
+        )
 
         self.assertTrue((self.output_dir / runner.METADATA_FILE).is_file())
         self.assertFalse((self.output_dir / runner.VARIANCE_FILE).exists())
+        self.assertFalse((self.output_dir / runner.TREND_FILE).exists())
 
     # Scenario: the output directory is the perf test directory itself
     # (`--output-dir .`), or a directory left over from an earlier run.
@@ -582,16 +681,21 @@ class ParseArgsTests(unittest.TestCase):
         self.assertIsInstance(args.measured_iterations, int)
         self.assertIsInstance(args.max_cv_percent, float)
 
-    # Scenario: settings that cannot produce a meaningful variance are supplied.
+    # Scenario: settings that cannot produce a meaningful variance or a
+    # well-named dashboard series are supplied.
     # Guarantees: fewer than two measured runs, negative warm-ups, a
-    # non-positive CV threshold, and non-numeric values are rejected before any
-    # run starts.
+    # non-positive CV threshold, non-numeric values, and series prefixes that
+    # would create oddly named or empty-segment dashboard series are rejected
+    # before any run starts.
     def test_invalid_settings_are_rejected(self):
         invalid = [
             ["--measured-iterations", "1"],
             ["--warmup-iterations", "-1"],
             ["--max-cv-percent", "0"],
             ["--measured-iterations", "five"],
+            ["--series-prefix", "Windows"],
+            ["--series-prefix", "windows_"],
+            ["--series-prefix", ""],
         ]
         for extra in invalid:
             with self.subTest(args=extra):

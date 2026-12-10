@@ -12,6 +12,11 @@ runner:
    --results-dir into <output-dir>/iter_NN.
 4. Analyzes the samples with analyze_idle_state_variance and writes
    <output-dir>/variance.json.
+5. With --series-prefix, also writes <output-dir>/trend.json: the idle memory
+   median and idle CPU mean as benchmark-action entries named
+   <prefix>_idle_ram_mib_median and <prefix>_idle_cpu_percentage_mean, with
+   the run-to-run spread and runner hardware in their tooltip text. The
+   nightly workflow publishes this file to the benchmark dashboard.
 
 The runner never deletes files. --output-dir must be new or empty, and files
 already in --results-dir are left in place and ignored.
@@ -24,7 +29,8 @@ Usage (relative paths are resolved against tools/pipeline_perf_test):
         --config test_suites/integration/continuous/idle-state-windows-docker.yaml \\
         --results-dir results/windows_idle_state_1core/gh-actions-benchmark \\
         --output-dir results/windows_idle_variance \\
-        [--warmup-iterations 1] [--measured-iterations 5] [--max-cv-percent 15]
+        [--warmup-iterations 1] [--measured-iterations 5] [--max-cv-percent 15] \\
+        [--series-prefix windows]
 
 Exits non-zero if the config is missing, --output-dir is not empty, an
 orchestrator run fails, a measured run writes no new benchmark JSON, or the
@@ -36,6 +42,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +57,7 @@ from analyze_idle_state_variance import (
     VarianceResult,
     analyze,
     write_output,
+    write_trend_output,
 )
 
 PERF_TEST_DIR = Path(__file__).resolve().parent.parent
@@ -57,6 +65,8 @@ REPO_ROOT = PERF_TEST_DIR.parent.parent
 ORCHESTRATOR_SCRIPT = "orchestrator/run_orchestrator.py"
 METADATA_FILE = "runner-metadata.json"
 VARIANCE_FILE = "variance.json"
+TREND_FILE = "trend.json"
+SERIES_PREFIX_PATTERN = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
 
 RunCommand = Callable[[list[str], Path], int]
 
@@ -159,6 +169,23 @@ def _format_metadata_markdown(metadata: Mapping[str, object]) -> str:
     return "\n".join(["### Runner metadata", "| Field | Value |", "|---|---|", *rows])
 
 
+def _runner_context(metadata: Mapping[str, object]) -> list[str]:
+    """Describe the measuring host in one tooltip line for the trend series.
+
+    Hosted runners are not a fixed hardware generation, so the image and CPU
+    let a reader tell a hardware change from an engine change in the trend.
+    """
+    image = " ".join(
+        str(value)
+        for value in (metadata.get("runner_image"), metadata.get("runner_image_version"))
+        if value
+    )
+    cores = metadata.get("logical_cores")
+    parts = [image, metadata.get("cpu_model"), f"{cores} logical cores" if cores else None]
+    described = [str(part) for part in parts if part]
+    return [f"Runner: {', '.join(described)}"] if described else []
+
+
 def _format_variance_markdown(title: str, result: VarianceResult) -> str:
     return "\n".join([f"### {title}", "```", result.report, "```"])
 
@@ -253,6 +280,15 @@ def _positive_float(value: str) -> float:
     return number
 
 
+def _series_prefix(value: str) -> str:
+    if not SERIES_PREFIX_PATTERN.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            "must be lowercase letters and digits, optionally joined by single"
+            f" underscores, got {value!r}"
+        )
+    return value
+
+
 def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run an idle-state scenario repeatedly and report memory and CPU variance."
@@ -295,6 +331,15 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--summary-title",
         default="Idle state variance",
         help="Heading for the job summary section.",
+    )
+    parser.add_argument(
+        "--series-prefix",
+        type=_series_prefix,
+        metavar="PREFIX",
+        help=(
+            f"Also write <output-dir>/{TREND_FILE} with the dashboard trend series"
+            " PREFIX_idle_ram_mib_median and PREFIX_idle_cpu_percentage_mean."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -365,6 +410,10 @@ def main(
 
     print(result.report)
     write_output(result, output_dir / VARIANCE_FILE)
+    if args.series_prefix:
+        write_trend_output(
+            result, output_dir / TREND_FILE, args.series_prefix, _runner_context(metadata)
+        )
     _append_step_summary(
         _format_variance_markdown(
             f"{args.summary_title} (N={args.measured_iterations})", result

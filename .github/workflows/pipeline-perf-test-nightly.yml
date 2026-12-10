@@ -367,6 +367,45 @@ jobs:
   windows-idle-state:
     uses: $/.github/workflows/pipeline-perf-windows-idle.yml
 
+  # Publishes the Windows idle memory median and CPU mean as a separate
+  # "Windows" suite on the nightly Idle State dashboard. It depends only on the
+  # Windows job, so Linux and Windows results publish independently, and the
+  # suite keeps its own history without trimming the Linux one.
+  update-windows-benchmarks:
+    runs-on: ubuntu-26.04
+    needs: [windows-idle-state]
+    permissions:
+      # contents permission to update benchmark contents in gh-pages branch
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Windows idle state trend series
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-idle-state-trend
+          path: windows_idle_state_results
+
+      - name: Update Windows idle state benchmark data
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: "Windows Idle State - Single Core"
+          tool: "customSmallerIsBetter"
+          output-file-path: windows_idle_state_results/trend.json
+          gh-pages-branch: benchmarks
+          max-items-in-chart: 100
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          benchmark-data-dir-path: "docs/benchmarks/nightly/idle-state"
+          auto-push: true
+          save-data-file: true
+
+      - name: Add benchmark link to job summary
+        run: |
+          echo "### Windows Idle State Benchmark Results" >> $GITHUB_STEP_SUMMARY
+          echo "[View the Windows section of the Idle State dashboard](https://open-telemetry.github.io/otel-arrow/benchmarks/nightly/idle-state/)" >> $GITHUB_STEP_SUMMARY
+
   update-benchmarks:
     runs-on: ubuntu-26.04
     needs: [pipeline-perf-test]
@@ -749,7 +788,8 @@ jobs:
       - pipeline-perf-test
       - update-benchmarks
       - windows-idle-state
+      - update-windows-benchmarks
     if: always()
     uses: open-telemetry/shared-workflows/.github/workflows/workflow-failure-issue.yml@38321f3f264e820a68c4d8dc4bb207638626bc54 # v0.27.0
     with:
-      success: ${{ needs.pipeline-perf-test.result == 'success' && needs.update-benchmarks.result == 'success' && needs.windows-idle-state.result == 'success' }}
+      success: ${{ needs.pipeline-perf-test.result == 'success' && needs.update-benchmarks.result == 'success' && needs.windows-idle-state.result == 'success' && needs.update-windows-benchmarks.result == 'success' }}

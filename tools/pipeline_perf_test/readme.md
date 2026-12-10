@@ -226,6 +226,14 @@ shows CPU, container memory, and process RSS with no incoming traffic;
 [Idle Memory Scaling](https://open-telemetry.github.io/otel-arrow/benchmarks/nightly/idle-memory-scaling/)
 shows how the memory footprint changes from 1 to 32 engine cores.
 
+The nightly Windows idle run (`scripts/run_idle_state_variance.py` with
+`--series-prefix windows`) adds a separate **Windows Idle State - Single Core**
+section to the Idle State dashboard. It publishes the median idle container
+memory and the mean idle CPU of its five measured runs, with the run-to-run
+spread and the runner hardware in the chart tooltips. Pull request runs
+requested with the `pipelineperf` label upload the same files as artifacts but
+do not publish them.
+
 ### Run Test Suites
 
 #### Pre-Reqs (first time)

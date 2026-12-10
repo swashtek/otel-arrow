@@ -116,7 +116,7 @@ significantly higher throughput.
 
 #### 8. Idle State
 
-**URL:** <https://open-telemetry.github.io/otel-arrow/benchmarks/continuous-idle-state/>
+**URL:** <https://open-telemetry.github.io/otel-arrow/benchmarks/nightly/idle-state/>
 
 Measures resource consumption in idle state across multiple core configurations
 (1, 2, 4, 8, 16, 32 cores) to validate the linear memory scaling model:
@@ -133,6 +133,16 @@ Where:
 
 This validates the share-nothing, thread-per-core architecture where each
 additional core adds a predictable amount of memory overhead.
+
+The same page has a separate **Windows Idle State - Single Core** section. Each
+night, a GitHub-hosted Windows runner runs the single-core idle test in a
+Windows Server Core container (one warm-up and five measured runs of 55-65
+seconds each) and publishes the median container memory
+(`windows_idle_ram_mib_median`) and the mean idle CPU
+(`windows_idle_cpu_percentage_mean`). Chart tooltips show the run-to-run spread
+and the runner hardware. Windows container memory also counts the Windows
+system processes that run inside the container, so compare it with earlier
+Windows points rather than with the Linux charts.
 
 #### 9. Binary Size
 

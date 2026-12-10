@@ -16,7 +16,10 @@ verdict: an idle engine accrues only a few CPU-accounting ticks per window, so
 its CV mostly reflects counting noise.
 
 run_idle_state_variance.py calls `analyze` after collecting the repeated
-runs. The script can also be run on its own against an existing directory.
+runs, and can also call `write_trend_output` to write one dashboard point per
+run set: the idle memory median and idle CPU mean, with their run-to-run
+spread in the tooltip text. The script can also be run on its own against an
+existing directory.
 
 Usage:
     python analyze_idle_state_variance.py <variance_dir> [output_json] [max_cv_percent] [expected_sample_count]
@@ -49,7 +52,7 @@ import statistics
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 METRIC_NAME = "idle_ram_mib_avg"
 CPU_METRIC_NAME = "idle_cpu_percentage_avg"
@@ -317,6 +320,66 @@ def write_output(result: VarianceResult, output_json: Path) -> None:
     output_json.parent.mkdir(parents=True, exist_ok=True)
     with open(output_json, "w", encoding="utf-8") as f:
         json.dump(_build_output(result), f, indent=2)
+
+
+def _trend_extra(aggregate: str, stats: Stats, suffix: str, digits: int, context: Sequence[str]) -> str:
+    cv = stats["cv_percent"]
+    cv_text = "n/a (mean is 0)" if cv is None else f"{cv:.2f}%"
+    spread = (
+        f"{aggregate} of {int(stats['count'])} runs"
+        f" (min {stats['min']:.{digits}f}, max {stats['max']:.{digits}f}{suffix}, CV {cv_text})"
+    )
+    return "\n".join([spread, *context])
+
+
+def _build_trend_entries(
+    result: VarianceResult, series_prefix: str, context: Sequence[str]
+) -> list[dict]:
+    """Build one dashboard point per metric for nightly trend charts.
+
+    Memory uses the median, which one outlier run cannot move. CPU uses the
+    mean, because each run accrues only a few CPU-accounting ticks and the
+    mean over all runs is the most precise estimate. `range` carries the
+    run-to-run standard deviation, and `extra` the spread and `context`.
+    """
+    window = result.window_stats
+    if window is not None:
+        context = [
+            f"Observation window: {window['min']:.1f}-{window['max']:.1f} s per run",
+            *context,
+        ]
+    stats = result.stats
+    entries = [
+        {"name": f"{series_prefix}_idle_ram_mib_median", "value": round(stats["median"], 2),
+         "unit": "MiB", "range": f"+/- {stats['stddev']:.2f}",
+         "extra": _trend_extra("Median", stats, " MiB", 2, context)},
+    ]
+    cpu = result.cpu_stats
+    if cpu is not None:
+        entries.append(
+            {"name": f"{series_prefix}_idle_cpu_percentage_mean", "value": round(cpu["mean"], 3),
+             "unit": "%", "range": f"+/- {cpu['stddev']:.3f}",
+             "extra": _trend_extra("Mean", cpu, "%", 3, context)}
+        )
+    return entries
+
+
+def write_trend_output(
+    result: VarianceResult,
+    output_json: Path,
+    series_prefix: str,
+    context: Sequence[str] = (),
+) -> None:
+    """Write the dashboard trend series for `result` as benchmark-action JSON.
+
+    Entries are named `<series_prefix>_idle_ram_mib_median` and, when CPU
+    variance was reported, `<series_prefix>_idle_cpu_percentage_mean`.
+    `context` lines (for example, the runner hardware) are appended to each
+    entry's tooltip text.
+    """
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_json, "w", encoding="utf-8") as f:
+        json.dump(_build_trend_entries(result, series_prefix, list(context)), f, indent=2)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

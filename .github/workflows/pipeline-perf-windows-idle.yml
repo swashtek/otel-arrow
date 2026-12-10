@@ -3,8 +3,10 @@
 # and reports idle memory and CPU variance in the job summary.
 #
 # Called by the nightly pipeline perf workflow, and by Pipeline Perf Dedicated
-# for pull requests labeled 'pipelineperf'. Results are uploaded as artifacts
-# and do not update the benchmark charts.
+# for pull requests labeled 'pipelineperf'. Results are uploaded as artifacts.
+# Only the nightly workflow publishes the trend series to the Windows section
+# of the nightly Idle State benchmark dashboard; pull request runs never
+# update the benchmark charts.
 name: Pipeline Perf Windows Idle
 
 permissions:
@@ -95,7 +97,9 @@ jobs:
       # The runner records runner metadata, runs the warm-up and measured
       # iterations, and reports idle memory and CPU variance (memory sets the
       # stability verdict against --max-cv-percent; CPU is context only).
-      # Each iteration observes the idle engine for 55-65 s.
+      # Each iteration observes the idle engine for 55-65 s. It also writes
+      # trend.json, the windows_* memory median and CPU mean series that the
+      # nightly workflow publishes to the benchmark dashboard.
       - name: Run idle state variance test (1 core)
         shell: pwsh
         working-directory: ./tools/pipeline_perf_test
@@ -110,6 +114,7 @@ jobs:
           --measured-iterations 5
           --max-cv-percent 15
           --summary-title "Windows idle state variance (1 core)"
+          --series-prefix windows
 
       # The runner writes variance.json only when every measured run succeeds
       # and the analysis is valid. It is uploaded alone, by exact path, so a
@@ -121,6 +126,17 @@ jobs:
         with:
           name: windows-idle-state-variance
           path: tools/pipeline_perf_test/results/windows_idle_variance/variance.json
+          if-no-files-found: error
+
+      # The dashboard trend series, written together with variance.json. Also
+      # uploaded alone by exact path, so the nightly publisher never receives
+      # a partial result.
+      - name: Upload idle state trend series
+        if: ${{ success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-idle-state-trend
+          path: tools/pipeline_perf_test/results/windows_idle_variance/trend.json
           if-no-files-found: error
 
       # Runner metadata, per-iteration samples, and raw reports, uploaded even
